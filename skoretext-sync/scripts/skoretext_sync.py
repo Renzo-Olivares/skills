@@ -58,6 +58,9 @@ DEFAULT_CONFIG = {
     # branch alone and syncs only the Flutter base and derived branches.
     'sync_skia_fork': True,
     'python': 'python3',
+    # Test files that also run whenever the branch changes Dart code in their package,
+    # because they check package-wide rules that the changed test files do not cover.
+    'extra_tests': ['packages/flutter_tools/test/general.shard/args_test.dart'],
     'name_check_dirs': ['engine/src/flutter/skia/modules/skparagraph',
                         'engine/src/flutter/skia/modules/skunicode'],
 }
@@ -606,6 +609,13 @@ def flutter_checks(ctx, unit, base, skia_rev):
                 root = _package_root(wt, f)
                 if root:
                     by_pkg.setdefault(root, []).append(os.path.relpath(f, root))
+        for extra in ctx.cfg.get('extra_tests') or []:
+            root = _package_root(wt, extra)
+            if (root and os.path.exists(os.path.join(wt, extra)) and
+                    any(f.startswith(root + '/') for f in dart_files)):
+                rel = os.path.relpath(extra, root)
+                if rel not in by_pkg.setdefault(root, []):
+                    by_pkg[root].append(rel)
         for root, tests in sorted(by_pkg.items()):
             steps.append(('tests-' + os.path.basename(root), [flutter, 'test'] + tests,
                           os.path.join(wt, root)))
@@ -736,7 +746,8 @@ def drive_base(ctx, unit):
         if pins == 0:
             raise Blocked('%s has no commit that changes only DEPS; cannot place the Skia pin'
                           % unit['branch'])
-        if mb == up and read_skia_revision(fl, old) == plan['tip_ref']:
+        if (mb == up and read_skia_revision(fl, old) == plan['tip_ref'] and
+                not run.get('edit')):
             unit['status'], unit['new'] = 'unchanged', old
             return
         unit.update({'base': up, 'todo': todo, 'next': 0, 'status': 'working'})
@@ -744,6 +755,18 @@ def drive_base(ctx, unit):
         ctx.save()
     if unit['status'] == 'working':
         advance_picks(ctx, unit)
+        if run.get('edit') and not unit.get('edited'):
+            # Hand the rebuilt base branch to the agent before its checks run. `continue`
+            # folds any fixup commits into the commits they name and then runs the checks.
+            unit['edited'] = True
+            unit['checking'] = True
+            ctx.save()
+            raise NeedsAgent(unit, 'edit', {
+                'base': unit['base'],
+                'instructions': 'Make the requested change to the base branch here. Commit a '
+                                'change to existing code with `git commit --fixup=<commit that '
+                                'owns it>`; commit new work as a normal commit. Then run '
+                                '`continue`.'})
         check_phase(ctx, unit, unit['base'], TIP_REF)
         unit['status'] = 'ready'
         ctx.save()
@@ -967,7 +990,7 @@ def start_run(ctx, args):
     ensure_worktree(fl['repo'], ctx.flutter_wt, '%s/%s' % (fl['upstream'], fl['main']))
 
     run = {'id': now().strftime('%Y%m%d-%H%M%S'), 'started': now().isoformat(timespec='seconds'),
-           'no_push': bool(args.no_push), 'plan': plan, 'warnings': [], 'waiting': None,
+           'no_push': bool(args.no_push), 'edit': bool(args.edit), 'plan': plan, 'warnings': [], 'waiting': None,
            'skia_upstream': rev(sk['repo'], '%s/%s' % (sk['upstream'], sk['main'])),
            'flutter_upstream': rev(fl['repo'], '%s/%s' % (fl['upstream'], fl['main'])),
            'stale': staleness(ctx, plan['tip_commit']), 'units': {}, 'order': []}
@@ -1316,6 +1339,9 @@ def main():
     p = sub.add_parser('check', help='read-only: report whether a sync is needed')
     p.set_defaults(func=cmd_check)
     p = sub.add_parser('run', help='start a sync')
+    p.add_argument('--edit', action='store_true',
+                   help='stop after rebuilding the base branch so a change can be committed '
+                        'to it; the change then flows into the branches built on it')
     p.add_argument('--no-push', action='store_true',
                    help='rebuild and check in the sync worktrees but push and move nothing')
     p.set_defaults(func=cmd_run)

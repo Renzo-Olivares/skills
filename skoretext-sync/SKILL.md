@@ -58,7 +58,7 @@ Run the script as `python3 <skill_dir>/scripts/skoretext_sync.py <command>`. Tre
 | Command | Use |
 |---|---|
 | `check` | Read-only. Reports whether a sync is needed and why. Fetches the upstream remotes; changes no branch. |
-| `run` | Starts a sync. Discards any unfinished earlier run. `--no-push` rebuilds and checks but pushes and moves nothing. |
+| `run` | Starts a sync. Discards any unfinished earlier run. `--no-push` rebuilds and checks but pushes and moves nothing. `--edit` is for changing the base branch itself; see below. |
 | `continue` | Resumes after you resolved what the script was waiting for. `--push` pushes a run started with `--no-push`. |
 | `cannot-resolve --reason "..."` | The waiting step is not yours to resolve (see the judgement rules). |
 | `status` | Shows an unfinished run and what it waits for. |
@@ -102,12 +102,22 @@ The checks are:
 
 - `prepare`: builds the Flutter tool and resolves packages.
 - `dart-format` and `dart-analyze`: `dart format` and `dart analyze --fatal-infos` on the Dart files the branch changes.
-- `tests-<package>`: the test files the branch changes.
+- `tests-<package>`: the test files the branch changes, plus the files listed under `extra_tests` in the config when the branch changes Dart code in their package. By default that is `args_test.dart` of the Flutter tool, which checks the help text of every command-line option.
 - `gn-test`: `engine/src/flutter/tools/gn_test.py`, when the branch changes the `gn` script.
 - `engine-format`: `et format --dry-run`, when the branch changes files under `engine/`. To fix a failure, run `engine/src/flutter/bin/et format` in the worktree and commit the result as fixups.
 - The Skia name check: every Skia source list, define and file named by Flutter's Skia build files must exist in the Skia revision the branch pins.
 
 A failure of `prepare` is an environment problem, and a failure of the Skia name check is not fixable by you; in both cases the branch waits for the user.
+
+### When `kind` is `edit`
+
+This happens only in a run started with `run --edit`, which the user asks for when the base branch itself needs a change (for example a fix for a CI failure). The script has rebuilt the base branch in `worktree` and stopped before its checks.
+
+1. Make the change the user asked for, and nothing else.
+2. Commit a change to code that an existing commit owns with `git -C <worktree> commit --fixup=<that commit>`. Commit genuinely new work as a normal commit.
+3. Run `continue`. The script folds the fixups into their commits, runs the checks, and rebuilds every branch built on the base branch so they pick up the change.
+
+Never start a run with `--edit` on your own, and never in an unattended run.
 
 ## Running unattended
 
