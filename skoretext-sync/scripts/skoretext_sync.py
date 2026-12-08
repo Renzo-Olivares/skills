@@ -26,8 +26,6 @@ REF_NS = 'refs/skoretext-sync'
 TIP_REF = REF_NS + '/tip'
 DNS_RE = re.compile(r'do[\s_-]*not[\s_-]*submit', re.I)
 SKIA_REV_RE = re.compile(r"^(\s*'skia_revision':\s*')[^']*(')", re.M)
-SKIA_DEP_RE = re.compile(
-    r"Var\('skia_git'\)\s*\+\s*'/skia\.git'\s*\+\s*'@'\s*\+\s*Var\('skia_revision'\)")
 MARKER_RE = re.compile(r'^(<<<<<<<|>>>>>>>)( |$)', re.M)
 DONE = ('pushed', 'unchanged', 'blocked')
 
@@ -61,6 +59,8 @@ DEFAULT_CONFIG = {
     # Test files that also run whenever the branch changes Dart code in their package,
     # because they check package-wide rules that the changed test files do not cover.
     'extra_tests': ['packages/flutter_tools/test/general.shard/args_test.dart'],
+    # Path of the Skia dependency entry in the Flutter DEPS file.
+    'skia_dep_path': 'engine/src/flutter/third_party/skia',
     'name_check_dirs': ['engine/src/flutter/skia/modules/skparagraph',
                         'engine/src/flutter/skia/modules/skunicode'],
 }
@@ -434,10 +434,55 @@ def reset_worktree(wt, commit):
 
 # --------------------------------------------------------------------------- DEPS pins
 
-def read_skia_revision(repo, commit):
-    p = git(repo, 'show', '%s:DEPS' % commit, check=False)
-    m = SKIA_REV_RE.search(p.stdout) if p.returncode == 0 else None
-    return p.stdout[m.end(1):m.start(2)] if m else None
+def _dep_entry_re(ctx):
+    """Matches the Skia dependency entry: its key line, the value expression, the comma."""
+    return re.compile(r"^(\s*'%s':\s*\n\s*)([^\n]*?)(,[ \t]*)$" %
+                      re.escape(ctx.cfg['skia_dep_path']), re.M)
+
+
+def skia_revision_in(ctx, text):
+    """Returns the revision the Skia dependency entry of this DEPS text resolves to."""
+    m = _dep_entry_re(ctx).search(text or '')
+    if not m:
+        return None
+    expr = m.group(2)
+    if "'@'" in expr:
+        tail = expr.rsplit("'@'", 1)[1].lstrip(' +').strip()
+        var = re.match(r"Var\('([^']+)'\)$", tail)
+        if var:
+            value = re.search(r"^\s*'%s':\s*'([^']*)'" % re.escape(var.group(1)), text, re.M)
+            return value.group(1) if value else None
+        literal = re.match(r"'([^']*)'$", tail)
+        return literal.group(1) if literal else None
+    inline = re.search(r"@([^'@]+)'$", expr)
+    return inline.group(1) if inline else None
+
+
+def read_skia_revision(ctx, commit):
+    p = git(ctx.flutter['repo'], 'show', '%s:DEPS' % commit, check=False)
+    return skia_revision_in(ctx, p.stdout) if p.returncode == 0 else None
+
+
+def skia_variable_in(text):
+    m = SKIA_REV_RE.search(text or '')
+    return text[m.end(1):m.start(2)] if m else None
+
+
+def pinned_deps_text(ctx, text, item):
+    """Returns DEPS text whose Skia dependency entry points at the pin.
+
+    Only the dependency entry is edited. The skia_revision variable keeps the upstream
+    value, which the upstream Skia roller rewrites several times a day; leaving that line
+    alone keeps the pin commit from conflicting with every roll.
+    """
+    if item['pin'] == 'gerrit':
+        expr = "Var('skia_git') + '/skia.git' + '@' + '%s'" % item['value']
+    else:
+        expr = "'%s.git' + '@' + '%s'" % (item['url'], item['value'])
+    new, n = _dep_entry_re(ctx).subn(lambda m: m.group(1) + expr + m.group(3), text)
+    if n != 1:
+        raise Blocked('expected one Skia dependency entry in DEPS, found %d' % n)
+    return new
 
 
 def apply_pin(ctx, unit, item):
@@ -445,24 +490,21 @@ def apply_pin(ctx, unit, item):
     path = os.path.join(wt, 'DEPS')
     with open(path) as f:
         text = f.read()
-    value = item['value']
-    text, n = SKIA_REV_RE.subn(lambda m: m.group(1) + value + m.group(2), text)
-    if n != 1:
-        raise Blocked("expected one 'skia_revision' line in DEPS, found %d" % n)
-    if item['pin'] == 'gerrit':
-        message = 'DO NOT SUBMIT: Point DEPS skia_revision to %s' % value
-    else:
-        url = item['url']
-        text, n = SKIA_DEP_RE.subn(lambda m: "'%s.git' + '@' + Var('skia_revision')" % url, text)
-        if n != 1:
-            raise Blocked('expected one Skia dependency line in DEPS, found %d' % n)
-        message = 'DO NOT SUBMIT: Point DEPS skia to %s at %s' % (url, value[:12])
-    with open(path, 'w') as f:
-        f.write(text)
-    if not out(wt, 'status', '--porcelain', '--', 'DEPS'):
+    new = pinned_deps_text(ctx, text, item)
+    if new == text:
         return
+    if item['pin'] == 'gerrit':
+        subject = 'DO NOT SUBMIT: Point the Skia dependency in DEPS to %s' % item['value']
+    else:
+        subject = 'DO NOT SUBMIT: Point the Skia dependency in DEPS to %s at %s' % (
+            item['url'], item['value'][:12])
+    body = ('Only the Skia dependency entry is edited. The skia_revision variable keeps the\n'
+            'upstream value and is not used on this branch, so Skia rolls upstream do not\n'
+            'conflict with this commit.')
+    with open(path, 'w') as f:
+        f.write(new)
     git(wt, 'add', 'DEPS')
-    wgit(wt, 'commit', '-m', message)
+    wgit(wt, 'commit', '-m', subject, '-m', body)
 
 
 # --------------------------------------------------------------------------- pick loop
@@ -746,7 +788,12 @@ def drive_base(ctx, unit):
         if pins == 0:
             raise Blocked('%s has no commit that changes only DEPS; cannot place the Skia pin'
                           % unit['branch'])
-        if (mb == up and read_skia_revision(fl, old) == plan['tip_ref'] and
+        old_deps = git(fl, 'show', old + ':DEPS', check=False).stdout
+        up_deps = git(fl, 'show', up + ':DEPS', check=False).stdout
+        # Unchanged only when the pin is current and written on the dependency entry,
+        # that is, when the skia_revision variable still has the upstream value.
+        if (mb == up and skia_revision_in(ctx, old_deps) == plan['tip_ref'] and
+                skia_variable_in(old_deps) == skia_variable_in(up_deps) and
                 not run.get('edit')):
             unit['status'], unit['new'] = 'unchanged', old
             return
@@ -855,7 +902,7 @@ def drive_custom(ctx, unit):
         old = unit.get('old')
         if (old and base['status'] == 'unchanged' and skia['status'] == 'unchanged' and
                 rev(fl, old + '~1') == base['new'] and
-                read_skia_revision(fl, old) == skia['new']):
+                read_skia_revision(ctx, old) == skia['new']):
             unit['status'], unit['new'] = 'unchanged', old
             return
         todo = [{'pin': 'fork', 'value': skia['new'], 'url': ctx.fork_url()}]
@@ -920,7 +967,7 @@ def staleness(ctx, tip_commit):
             'gerrit_tip_base_date': out(sk['repo'], 'log', '-1', '--format=%cs', tip_base),
             'behind_upstream_skia': int(out(sk['repo'], 'rev-list', '--count',
                                             '%s..%s' % (tip_base, up)))}
-    pin = read_skia_revision(fl['repo'], '%s/%s' % (fl['upstream'], fl['main']))
+    pin = read_skia_revision(ctx, '%s/%s' % (fl['upstream'], fl['main']))
     if pin and rev(sk['repo'], pin):
         info['flutter_pin'] = pin
         info['behind_flutter_pin'] = int(out(sk['repo'], 'rev-list', '--count',
@@ -1188,7 +1235,7 @@ def cmd_check(args):
         if last.get('signature') != plan.get('signature'):
             reasons.append('The CL chain changed since the last sync')
     else:
-        pinned = read_skia_revision(fl['repo'], fl['base_branch'])
+        pinned = read_skia_revision(ctx, fl['base_branch'])
         if pinned != plan['tip_ref']:
             reasons.append('%s pins %s; the tip is now %s' % (
                 fl['base_branch'], pinned, plan['tip_ref']))

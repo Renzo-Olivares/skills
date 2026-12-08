@@ -13,7 +13,7 @@ Keeps one Skia fork branch and several Flutter fork branches current with a chai
 |---|---|---|
 | Skia fork | `main` | Fast-forwarded to upstream `main`. |
 | Skia fork | `skoretext` | Upstream `main` plus the open CLs of the chain, cherry-picked in order. |
-| Flutter fork | `skoretext` | Upstream `master`, plus the feature commits, plus one generated pin commit that sets `skia_revision` in `DEPS` to the Gerrit ref of the chain's tip CL. |
+| Flutter fork | `skoretext` | Upstream `master`, plus the feature commits, plus one generated pin commit that points the Skia dependency entry in `DEPS` at the Gerrit ref of the chain's tip CL. |
 | Flutter fork | each derived branch | `skoretext` plus that branch's own commits. |
 | Flutter fork | `skoretext-custom` | `skoretext` plus one generated commit that points `DEPS` at the Skia fork and the new Skia `skoretext` commit. |
 
@@ -21,7 +21,7 @@ Rules the script follows:
 
 - The chain is found from a remembered tip CL, never from CL titles. A new open CL stacked on the tip becomes the new tip. `DO NOT SUBMIT` CLs on top are left out.
 - Skia `skoretext` first tries the latest patchset of every CL, including new CLs they now sit on. If that hits a conflict you may not resolve, it falls back to the patchsets the tip CL was built on.
-- Pin commits are dropped and regenerated, never rebased, so a Skia roll upstream cannot conflict with them.
+- Pin commits are dropped and regenerated, never rebased. They edit only the Skia dependency entry in `DEPS` and leave the `skia_revision` variable at its upstream value. The upstream Skia roller rewrites that variable several times a day, so a pin written there would put the branches into conflict after every roll.
 - Pushes use `--force-with-lease`. The old tip of every pushed branch is saved under `refs/skoretext-sync/backup/<run>/<branch>` first.
 - Flutter `skoretext` is pushed first, then each derived branch as it passes. Skia `skoretext` and `skoretext-custom` are pushed together.
 - All work happens in two sync worktrees under the sync home. Normal checkouts are not switched or stashed. A clean checkout that sits on a rewritten branch is moved to the new tip.
