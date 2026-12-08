@@ -13,6 +13,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,9 +49,14 @@ DEFAULT_CONFIG = {
     # 'run' lets the repository's pre-push hook run when pushing from a sync worktree.
     # 'skip' turns it off for those pushes; use it only when the hook cannot run there.
     'push_hooks': 'run',
-    # engine/src/flutter/tools/gn_test.py also needs a fully provisioned engine checkout.
-    # 'run' runs it when the branch changes the gn script; 'skip' leaves it to CI.
-    'gn_test': 'run',
+    # 'sync' runs `gclient sync` in the Flutter sync worktree so that the checks that need
+    # the engine's dependencies (engine formatting, gn_test.py) can run. 'none' keeps a
+    # plain checkout and leaves those checks to CI.
+    'engine_deps': 'sync',
+    'gclient': 'gclient',
+    # False leaves the Skia fork (its main and chain branch) and the Flutter custom
+    # branch alone and syncs only the Flutter base and derived branches.
+    'sync_skia_fork': True,
     'python': 'python3',
     'name_check_dirs': ['engine/src/flutter/skia/modules/skparagraph',
                         'engine/src/flutter/skia/modules/skunicode'],
@@ -367,6 +373,48 @@ def ensure_worktree(repo, path, start):
     wgit(repo, 'worktree', 'add', '--detach', path, start)
 
 
+def provision_engine(ctx, upstream, run_id):
+    """Runs `gclient sync` in the Flutter sync worktree at the upstream commit.
+
+    Returns None on success, or the reason the dependencies could not be synced.
+    """
+    wt, repo = ctx.flutter_wt, ctx.flutter['repo']
+    reset_worktree(wt, upstream)
+    deps = out(repo, 'rev-parse', upstream + ':DEPS')
+    if ctx.state.get('engine_deps') == deps and os.path.exists(
+            os.path.join(wt, '.gclient_entries')):
+        return None
+    gclient_file = os.path.join(wt, '.gclient')
+    if not os.path.exists(gclient_file):
+        template = os.path.join(wt, 'engine', 'scripts', 'standard.gclient')
+        if not os.path.exists(template):
+            return 'no gclient template at engine/scripts/standard.gclient'
+        shutil.copyfile(template, gclient_file)
+    # A gclient hook of the Flutter repository turns on per-worktree git config for the
+    # whole repository when run inside a worktree. Put that setting back as it was.
+    key = 'extensions.worktreeConfig'
+    before = git(repo, 'config', '--local', '--get', key, check=False).stdout.strip()
+    log_dir = os.path.join(ctx.home, 'logs', run_id)
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, 'gclient-sync.log')
+    try:
+        with open(log_file, 'w') as f:
+            rc = subprocess.run([ctx.cfg['gclient'], 'sync', '-D'], cwd=wt, stdout=f,
+                                stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
+    except subprocess.TimeoutExpired:
+        rc = 124
+    except OSError as e:
+        return 'could not start %s: %s' % (ctx.cfg['gclient'], e)
+    finally:
+        if not before:
+            git(repo, 'config', '--local', '--unset', key, check=False)
+    if rc != 0:
+        return 'gclient sync failed with exit code %d; see %s' % (rc, log_file)
+    ctx.state['engine_deps'] = deps
+    ctx.save()
+    return None
+
+
 def abort_ops(wt):
     if not os.path.isdir(wt):
         return
@@ -562,13 +610,21 @@ def flutter_checks(ctx, unit, base, skia_rev):
             steps.append(('tests-' + os.path.basename(root), [flutter, 'test'] + tests,
                           os.path.join(wt, root)))
     skipped = []
+    have_deps = ctx.cfg.get('engine_deps') == 'sync'
+    no_deps = ' (needs engine dependencies; engine_deps in config is "none")'
     if any(f in ('engine/src/flutter/tools/gn', 'engine/src/flutter/tools/gn_test.py')
            for f in changed):
-        if ctx.cfg.get('gn_test') == 'skip':
-            skipped.append('gn-test (gn_test in config is "skip")')
-        else:
+        if have_deps:
             steps.append(('gn-test', [ctx.cfg['python'], 'engine/src/flutter/tools/gn_test.py'],
                           wt))
+        else:
+            skipped.append('gn-test' + no_deps)
+    if any(f.startswith('engine/') for f in changed):
+        if have_deps:
+            et = os.path.join(wt, 'engine', 'src', 'flutter', 'bin', 'et')
+            steps.append(('engine-format', [et, 'format', '--dry-run'], wt))
+        else:
+            skipped.append('engine-format' + no_deps)
     log_dir = os.path.join(ctx.home, 'logs', ctx.run['id'])
     os.makedirs(log_dir, exist_ok=True)
     failures, ran = [], []
@@ -663,6 +719,8 @@ def _base_unit(ctx):
 def drive_base(ctx, unit):
     fl, wt = ctx.flutter['repo'], ctx.flutter_wt
     plan, run = ctx.run['plan'], ctx.run
+    if run.get('flutter_block'):
+        raise Blocked('engine dependencies: ' + run['flutter_block'])
     if unit['status'] == 'pending':
         old, up = unit['old'], run['flutter_upstream']
         mb = out(fl, 'merge-base', old, up)
@@ -812,13 +870,21 @@ def acquire_lock(ctx):
     return path
 
 
+def managed_branches(ctx):
+    """Returns [(repo config, [branch])] for the branches this configuration syncs."""
+    sk, fl = ctx.skia, ctx.flutter
+    fork = ctx.cfg.get('sync_skia_fork')
+    flutter = [fl['base_branch']] + list(fl['derived_branches'])
+    if fork and fl.get('custom_branch'):
+        flutter.append(fl['custom_branch'])
+    return [(sk, [sk['main'], sk['branch']] if fork else []), (fl, flutter)]
+
+
 def fetch_all(ctx):
     sk, fl = ctx.skia, ctx.flutter
     git(sk['repo'], 'fetch', '--no-tags', sk['upstream'], sk['main'])
     git(fl['repo'], 'fetch', '--no-tags', fl['upstream'], fl['main'])
-    for r, branches in ((sk, [sk['main'], sk['branch']]),
-                        (fl, [fl['base_branch']] + list(fl['derived_branches']) +
-                         ([fl['custom_branch']] if fl.get('custom_branch') else []))):
+    for r, branches in managed_branches(ctx):
         for b in branches:
             git(r['repo'], 'fetch', '--no-tags', r['origin'], b, check=False)
 
@@ -876,12 +942,12 @@ def start_run(ctx, args):
         ctx.state['run'] = None
     if not ctx.tip_change():
         raise Fatal('No tip CL configured. Run `init --tip-change N`.')
-    managed = {sk['repo']: [sk['main'], sk['branch']],
-               fl['repo']: [fl['base_branch']] + list(fl['derived_branches']) +
-               ([fl['custom_branch']] if fl.get('custom_branch') else [])}
+    fork = bool(ctx.cfg.get('sync_skia_fork'))
     dirty = []
-    for repo, branches in managed.items():
-        for path, b in worktrees(repo):
+    for r, branches in managed_branches(ctx):
+        if not branches:
+            continue
+        for path, b in worktrees(r['repo']):
             if b in branches and is_dirty(path):
                 dirty.append('%s (on %s)' % (path, b))
     if dirty:
@@ -896,7 +962,8 @@ def start_run(ctx, args):
     ctx.state['tip_change'] = plan['tip_change']
     git(sk['repo'], 'fetch', '--no-tags', ctx.cfg['skia_fetch_url'],
         '+%s:%s' % (plan['tip_ref'], TIP_REF))
-    ensure_worktree(sk['repo'], ctx.skia_wt, '%s/%s' % (sk['upstream'], sk['main']))
+    if fork:
+        ensure_worktree(sk['repo'], ctx.skia_wt, '%s/%s' % (sk['upstream'], sk['main']))
     ensure_worktree(fl['repo'], ctx.flutter_wt, '%s/%s' % (fl['upstream'], fl['main']))
 
     run = {'id': now().strftime('%Y%m%d-%H%M%S'), 'started': now().isoformat(timespec='seconds'),
@@ -923,12 +990,21 @@ def start_run(ctx, args):
     add('base', 'flutter', fl['base_branch'])
     for b in fl['derived_branches']:
         add('derived', 'flutter', b)
-    add('skia', 'skia', sk['branch'])
-    if fl.get('custom_branch'):
-        add('custom', 'flutter', fl['custom_branch'])
+    if fork:
+        add('skia', 'skia', sk['branch'])
+        if fl.get('custom_branch'):
+            add('custom', 'flutter', fl['custom_branch'])
+    else:
+        plan['notes'].append('The Skia fork and the Flutter custom branch were not synced '
+                             '(sync_skia_fork in config is false)')
     ctx.state['run'] = run
     ctx.save()
-    sync_skia_main(ctx, run['no_push'], run['warnings'])
+    if ctx.cfg.get('engine_deps') == 'sync':
+        log('Syncing engine dependencies (gclient sync) ...')
+        run['flutter_block'] = provision_engine(ctx, run['flutter_upstream'], run['id'])
+        ctx.save()
+    if fork:
+        sync_skia_main(ctx, run['no_push'], run['warnings'])
     advance(ctx)
 
 
@@ -1129,7 +1205,8 @@ def cmd_continue(args):
     try:
         if args.push:
             ctx.run['no_push'] = False
-            sync_skia_main(ctx, False, ctx.run['warnings'])
+            if ctx.cfg.get('sync_skia_fork'):
+                sync_skia_main(ctx, False, ctx.run['warnings'])
         advance(ctx)
     finally:
         os.remove(lock)
@@ -1183,6 +1260,24 @@ def cmd_abort(args):
     emit({'status': 'idle'})
 
 
+def cmd_cleanup(args):
+    ctx = Ctx()
+    if ctx.run:
+        raise Fatal('A run is unfinished. Finish it or run `abort` first.')
+    result = {}
+    for repo, path in ((ctx.skia['repo'], ctx.skia_wt), (ctx.flutter['repo'], ctx.flutter_wt)):
+        if not os.path.exists(path):
+            continue
+        p = git(repo, 'worktree', 'remove', '--force', path, check=False)
+        result[path] = 'removed' if not os.path.exists(path) else (
+            'not removed: ' + (p.stderr or p.stdout).strip()[-300:])
+    shutil.rmtree(os.path.join(ctx.home, 'logs'), ignore_errors=True)
+    ctx.state.pop('engine_deps', None)
+    ctx.save()
+    emit({'status': 'ok', 'worktrees': result,
+          'kept': ['config.json', 'state.json', 'sync-log.jsonl', 'backup refs']})
+
+
 def cmd_undo(args):
     ctx = Ctx()
     entry = None
@@ -1234,6 +1329,9 @@ def main():
     p.set_defaults(func=cmd_status)
     p = sub.add_parser('abort', help='drop an unfinished run')
     p.set_defaults(func=cmd_abort)
+    p = sub.add_parser('cleanup', help='delete the sync worktrees, engine dependencies and '
+                                       'check logs; the next run recreates them')
+    p.set_defaults(func=cmd_cleanup)
     p = sub.add_parser('undo', help='restore the branches a run pushed')
     p.add_argument('--run', required=True, help='run id from sync-log.jsonl')
     p.set_defaults(func=cmd_undo)

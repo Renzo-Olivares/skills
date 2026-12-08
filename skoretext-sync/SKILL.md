@@ -39,14 +39,15 @@ python3 <skill_dir>/scripts/skoretext_sync.py init \
 
 Both checkouts need an `origin` remote (the fork) and an `upstream` remote. Branch names, remote names, the Gerrit host and the age limit for `check` can be changed in `config.json`; the defaults are at the top of the script.
 
-### Checks that need a full engine checkout
+### Settings the user decides
 
-The sync worktrees are plain checkouts without the engine's dependencies. Two checks cannot run in such a tree. Each has a setting in `config.json`, and changing either is the user's decision; never change them yourself.
+These are in `config.json`. Changing any of them is the user's decision; never change them yourself.
 
-- **`push_hooks`** (default `"run"`): the Flutter repository's pre-push hook runs the engine formatting check. With `"run"`, the hook runs when pushing from a sync worktree and the push fails if the hook cannot start. With `"skip"`, the hook is not run for those pushes.
-- **`gn_test`** (default `"run"`): `engine/src/flutter/tools/gn_test.py` is run when a branch changes the `gn` script. With `"skip"`, it is not run.
+- **`engine_deps`** (default `"sync"`): the engine formatting check and `gn_test.py` need the engine's dependencies. With `"sync"`, each run starts by running `gclient sync` in the Flutter sync worktree at the upstream commit. The first time this downloads tens of gigabytes; later runs fetch only what changed, and the step is skipped when upstream `DEPS` is unchanged. It needs `gclient` on the `PATH` (or its path in the `gclient` setting). With `"none"`, the worktree stays a plain checkout and those two checks are skipped.
+- **`push_hooks`** (default `"run"`): the Flutter repository's pre-push hook repeats the engine formatting check. With `"run"`, the hook runs when pushing from a sync worktree. With `"skip"`, it is not run for those pushes.
+- **`sync_skia_fork`** (default `true`): with `false`, the Skia fork and `skoretext-custom` are left alone and only Flutter `skoretext` and the derived branches are synced.
 
-A skipped check is covered only by CI on the pushed branches, and is listed under `checks_skipped` in the result. The alternative to skipping is to provision the Flutter sync worktree as a full engine checkout with `gclient sync`.
+A skipped check is covered only by CI on the pushed branches, and is listed under `checks_skipped` in the result.
 
 Local operations in a sync worktree (checkout, cherry-pick, commit, rebase) always run with repository hooks off. Those hooks only print reminders.
 
@@ -62,6 +63,7 @@ Run the script as `python3 <skill_dir>/scripts/skoretext_sync.py <command>`. Tre
 | `cannot-resolve --reason "..."` | The waiting step is not yours to resolve (see the judgement rules). |
 | `status` | Shows an unfinished run and what it waits for. |
 | `abort` | Drops an unfinished run. Pushed branches stay as they are. |
+| `cleanup` | Deletes the two sync worktrees, including the engine dependencies, and the check logs. Keeps the config, state, sync log and backup refs. The next run recreates the worktrees and downloads the dependencies again. Run it only when the user asks for it. |
 | `undo --run <id>` | Restores the branches that run pushed. Run ids are in `sync-log.jsonl`. |
 
 Every command prints one JSON object on stdout. Progress goes to stderr.
@@ -96,7 +98,16 @@ The branch was rebuilt but a check failed. `detail.failures` lists each failed c
 2. If it is, fix the files in `worktree` and commit each fix with `git -C <worktree> commit --fixup=<commit that owns the code>`. The script folds fixups into their commits and re-runs the checks on `continue`.
 3. If it is not, run `cannot-resolve --reason "<one sentence>"`.
 
-The checks are: a `prepare` step that builds the Flutter tool and resolves packages, `dart format` and `dart analyze --fatal-infos` on the Dart files the branch changes, the tests the branch changes, `engine/src/flutter/tools/gn_test.py` when the branch changes the `gn` script, and a check that every Skia source list, define and file named by Flutter's Skia build files exists in the Skia revision the branch pins. A failure of `prepare` is an environment problem, and a failure of the Skia name check is not fixable by you; in both cases the branch waits for the user.
+The checks are:
+
+- `prepare`: builds the Flutter tool and resolves packages.
+- `dart-format` and `dart-analyze`: `dart format` and `dart analyze --fatal-infos` on the Dart files the branch changes.
+- `tests-<package>`: the test files the branch changes.
+- `gn-test`: `engine/src/flutter/tools/gn_test.py`, when the branch changes the `gn` script.
+- `engine-format`: `et format --dry-run`, when the branch changes files under `engine/`. To fix a failure, run `engine/src/flutter/bin/et format` in the worktree and commit the result as fixups.
+- The Skia name check: every Skia source list, define and file named by Flutter's Skia build files must exist in the Skia revision the branch pins.
+
+A failure of `prepare` is an environment problem, and a failure of the Skia name check is not fixable by you; in both cases the branch waits for the user.
 
 ## Running unattended
 
