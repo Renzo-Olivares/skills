@@ -34,7 +34,7 @@ A rebase can apply cleanly and still break, for example when upstream changes a 
 Do not fix these:
 
 - Anything that requires changing what the feature code does at run time.
-- Anything that requires editing code the branch's commits did not add.
+- Anything that requires editing code the branch's commits did not add. That includes code added by a commit of the branch underneath: a fixup made while one branch is waiting can only be folded into that branch's own commits.
 - A test that now fails because the behaviour it asserts changed upstream. That is a decision for the user.
 - A missing Skia build-file name. The script blocks the branch itself.
 - A failure caused by the environment, such as a toolchain download that fails. Report it; do not work around it.

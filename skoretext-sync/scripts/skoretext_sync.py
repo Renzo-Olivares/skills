@@ -40,7 +40,13 @@ DEFAULT_CONFIG = {
                 'main': 'master', 'base_branch': 'skoretext',
                 'derived_branches': ['skoretext-enabled-test-verification',
                                      'skunicode_apple-enabled-test-verification'],
-                'custom_branch': 'skoretext-custom'},
+                'custom_branch': 'skoretext-custom',
+                # Optional branch that sits directly on upstream and carries no pin. When
+                # set, the base branch is built on it instead of on upstream, and the
+                # branches listed with it are built on it the way derived branches are
+                # built on the base branch.
+                'foundation_branch': None,
+                'foundation_derived_branches': []},
     'fork_deps_url': None,
     'max_age_days': 1,
     'keep_days': 30,
@@ -715,13 +721,21 @@ def check_phase(ctx, unit, base, skia_rev):
             raise NeedsAgent(unit, 'checks', {
                 'problem': 'the worktree has uncommitted changes; commit each fix with '
                            '`git commit --fixup=<commit that owns the code>`'})
-        subjects = out(wt, 'log', '--format=%s', '%s..HEAD' % base).splitlines()
-        if any(s.startswith(('fixup! ', 'squash! ')) for s in subjects):
+        if _fixups(wt, base):
             p = wgit(wt, 'rebase', '-i', '--autosquash', base, check=False)
             if p.returncode != 0:
                 wgit(wt, 'rebase', '--abort', check=False)
                 raise NeedsAgent(unit, 'checks', {
                     'problem': 'folding the fixup commits failed: ' + p.stderr.strip()[-400:]})
+            left = _fixups(wt, base)
+            if left:
+                # The commit a fixup names is not one of this branch's own commits, so it
+                # stayed a separate commit. Pushing it would publish a stray fixup.
+                raise NeedsAgent(unit, 'checks', {
+                    'problem': 'these fixup commits name a commit that this branch does not '
+                               'own (it belongs to the branch underneath), so they could not '
+                               'be folded in: %s. Remove them; this branch cannot change '
+                               'that code.' % '; '.join(left)})
             unit.setdefault('fixes', []).append({'commit': 'check fixes folded in', 'files': []})
     unit['checking'] = True
     ctx.save()
@@ -730,6 +744,11 @@ def check_phase(ctx, unit, base, skia_rev):
         raise NeedsAgent(unit, 'checks', {'failures': failures, 'base': base})
     unit['checking'] = False
     unit['new'] = rev(wt, 'HEAD')
+
+
+def _fixups(wt, base):
+    return [s for s in out(wt, 'log', '--format=%s', '%s..HEAD' % base).splitlines()
+            if s.startswith(('fixup! ', 'squash! '))]
 
 
 # --------------------------------------------------------------------------- pushing
@@ -768,84 +787,128 @@ def _base_unit(ctx):
     return ctx.run['units']['flutter:' + ctx.flutter['base_branch']]
 
 
+def _parent(ctx, unit):
+    """The unit this branch is built on, or None when it sits directly on upstream."""
+    return ctx.run['units'][unit['on']] if unit.get('on') else None
+
+
+def _source(unit):
+    """The commit this branch's own commits are read from: its tip, unless --take names one."""
+    return unit.get('source') or unit['old']
+
+
+def _fork_point(ctx, unit, parent):
+    """Returns the commit of the parent branch that this branch's own commits start after.
+
+    The branch sits on the parent's current tip, or (when an earlier run pushed the parent
+    but not this branch) on the parent tip recorded when it was last rebuilt. In a run
+    started with --take it may instead sit on the commit the parent is taken from.
+    """
+    fl, source = ctx.flutter['repo'], _source(unit)
+    recorded = ctx.state.get('derived_bases', {}).get(unit['branch'])
+    for c in (parent.get('source'), parent.get('old'), recorded):
+        if c and rev(fl, c) and is_ancestor(fl, c, source):
+            return c
+    raise Blocked('%s is not built on %s' % (unit['branch'], parent['branch']))
+
+
 def drive_base(ctx, unit):
+    """Rebuilds a branch that carries feature commits.
+
+    That is the foundation branch, which sits on upstream and has no pin, or the base
+    branch, which gets the Gerrit pin and sits on the foundation branch when one is
+    configured and on upstream otherwise.
+    """
     fl, wt = ctx.flutter['repo'], ctx.flutter_wt
     plan, run = ctx.run['plan'], ctx.run
+    parent, pinned = _parent(ctx, unit), unit.get('pinned', True)
+    bases = ctx.state.setdefault('derived_bases', {})
     if run.get('flutter_block'):
         raise Blocked('engine dependencies: ' + run['flutter_block'])
+    if parent and parent['status'] == 'blocked':
+        raise Blocked('waits for %s' % parent['branch'])
+    editing = run.get('edit') in (True, unit['branch'])
     if unit['status'] == 'pending':
-        old, up = unit['old'], run['flutter_upstream']
-        mb = out(fl, 'merge-base', old, up)
+        old, source, up = unit['old'], _source(unit), run['flutter_upstream']
+        target = parent['new'] if parent else up
+        fork = _fork_point(ctx, unit, parent) if parent else out(fl, 'merge-base', source, up)
         todo, pins = [], 0
-        for c in out(fl, 'rev-list', '--reverse', '%s..%s' % (mb, old)).split():
+        for c in out(fl, 'rev-list', '--reverse', '%s..%s' % (fork, source)).split():
             files = out(fl, 'diff-tree', '--no-commit-id', '--name-only', '-r', c).splitlines()
-            if files == ['DEPS']:
+            if pinned and files == ['DEPS']:
                 pins += 1
                 if pins == 1:
                     todo.append({'pin': 'gerrit', 'value': plan['tip_ref']})
             else:
                 todo.append({'commit': c, 'subject': subject(fl, c)})
-        if pins == 0:
-            raise Blocked('%s has no commit that changes only DEPS; cannot place the Skia pin'
-                          % unit['branch'])
-        old_deps = git(fl, 'show', old + ':DEPS', check=False).stdout
-        up_deps = git(fl, 'show', up + ':DEPS', check=False).stdout
-        # Unchanged only when the pin is current and written on the dependency entry,
-        # that is, when the skia_revision variable still has the upstream value.
-        if (mb == up and skia_revision_in(ctx, old_deps) == plan['tip_ref'] and
-                skia_variable_in(old_deps) == skia_variable_in(up_deps) and
-                not run.get('edit')):
+        if pinned and pins == 0:
+            if not unit.get('source'):
+                raise Blocked('%s has no commit that changes only DEPS; cannot place the '
+                              'Skia pin' % unit['branch'])
+            # Commits taken from elsewhere carry no pin yet; it goes on top of them.
+            todo.append({'pin': 'gerrit', 'value': plan['tip_ref']})
+        current = fork == target and not unit.get('source') and not editing
+        if current and pinned:
+            old_deps = git(fl, 'show', old + ':DEPS', check=False).stdout
+            up_deps = git(fl, 'show', up + ':DEPS', check=False).stdout
+            # Unchanged only when the pin is current and written on the dependency entry,
+            # that is, when the skia_revision variable still has the upstream value.
+            current = (skia_revision_in(ctx, old_deps) == plan['tip_ref'] and
+                       skia_variable_in(old_deps) == skia_variable_in(up_deps))
+        if current:
             unit['status'], unit['new'] = 'unchanged', old
+            if parent:
+                bases[unit['branch']] = fork
             return
-        unit.update({'base': up, 'todo': todo, 'next': 0, 'status': 'working'})
-        reset_worktree(wt, up)
+        unit.update({'base': target, 'todo': todo, 'next': 0, 'status': 'working'})
+        reset_worktree(wt, target)
         ctx.save()
     if unit['status'] == 'working':
         advance_picks(ctx, unit)
-        if run.get('edit') and not unit.get('edited'):
-            # Hand the rebuilt base branch to the agent before its checks run. `continue`
-            # folds any fixup commits into the commits they name and then runs the checks.
+        if editing and not unit.get('edited'):
+            # Hand the rebuilt branch to the agent before its checks run. `continue` folds
+            # any fixup commits into the commits they name and then runs the checks.
             unit['edited'] = True
             unit['checking'] = True
             ctx.save()
             raise NeedsAgent(unit, 'edit', {
                 'base': unit['base'],
-                'instructions': 'Make the requested change to the base branch here. Commit a '
+                'instructions': 'Make the requested change to this branch here. Commit a '
                                 'change to existing code with `git commit --fixup=<commit that '
                                 'owns it>`; commit new work as a normal commit. Then run '
                                 '`continue`.'})
-        check_phase(ctx, unit, unit['base'], TIP_REF)
+        # The base branch is checked against the Skia it pins. A branch without a pin is
+        # checked against the Skia revision upstream uses, when the Skia checkout has it.
+        skia_rev = TIP_REF if pinned else run['stale'].get('flutter_pin')
+        check_phase(ctx, unit, unit['base'], skia_rev)
+        if not skia_rev:
+            unit['checks_skipped'] = unit.get('checks_skipped', []) + [
+                'Skia name check (the Skia revision upstream uses is not in the Skia checkout)']
         unit['status'] = 'ready'
         ctx.save()
     if unit['status'] == 'ready' and not run['no_push']:
         push_unit(ctx, unit)
+        if parent:
+            bases[unit['branch']] = parent['new']
 
 
 def drive_derived(ctx, unit):
     fl, wt, run = ctx.flutter['repo'], ctx.flutter_wt, ctx.run
-    base = _base_unit(ctx)
-    if base['status'] == 'blocked':
-        raise Blocked('waits for %s' % base['branch'])
+    parent = _parent(ctx, unit) or _base_unit(ctx)
+    if parent['status'] == 'blocked':
+        raise Blocked('waits for %s' % parent['branch'])
     bases = ctx.state.setdefault('derived_bases', {})
     if unit['status'] == 'pending':
-        old = unit['old']
-        # The branch sits on the current base tip, or (when an earlier run pushed the
-        # base but not this branch) on the base tip recorded when it was last rebuilt.
-        recorded = bases.get(unit['branch'])
-        if is_ancestor(fl, base['old'], old):
-            fork = base['old']
-        elif recorded and rev(fl, recorded) and is_ancestor(fl, recorded, old):
-            fork = recorded
-        else:
-            raise Blocked('%s is not built on %s' % (unit['branch'], base['branch']))
-        if fork == base['new']:
+        old, source = unit['old'], _source(unit)
+        fork = _fork_point(ctx, unit, parent)
+        if fork == parent['new'] and not unit.get('source'):
             unit['status'], unit['new'] = 'unchanged', old
             bases[unit['branch']] = fork
             return
         todo = [{'commit': c, 'subject': subject(fl, c)} for c in
-                out(fl, 'rev-list', '--reverse', '%s..%s' % (fork, old)).split()]
-        unit.update({'base': base['new'], 'todo': todo, 'next': 0, 'status': 'working'})
-        reset_worktree(wt, base['new'])
+                out(fl, 'rev-list', '--reverse', '%s..%s' % (fork, source)).split()]
+        unit.update({'base': parent['new'], 'todo': todo, 'next': 0, 'status': 'working'})
+        reset_worktree(wt, parent['new'])
         ctx.save()
     if unit['status'] == 'working':
         advance_picks(ctx, unit)
@@ -854,7 +917,7 @@ def drive_derived(ctx, unit):
         ctx.save()
     if unit['status'] == 'ready' and not run['no_push']:
         push_unit(ctx, unit)
-        bases[unit['branch']] = base['new']
+        bases[unit['branch']] = parent['new']
 
 
 def drive_skia(ctx, unit):
@@ -940,11 +1003,20 @@ def acquire_lock(ctx):
     return path
 
 
+def flutter_branches(ctx):
+    """The Flutter branches that carry commits of their own, in the order they are built."""
+    fl = ctx.flutter
+    lower = []
+    if fl.get('foundation_branch'):
+        lower = [fl['foundation_branch']] + list(fl.get('foundation_derived_branches') or [])
+    return lower + [fl['base_branch']] + list(fl['derived_branches'])
+
+
 def managed_branches(ctx):
     """Returns [(repo config, [branch])] for the branches this configuration syncs."""
     sk, fl = ctx.skia, ctx.flutter
     fork = ctx.cfg.get('sync_skia_fork')
-    flutter = [fl['base_branch']] + list(fl['derived_branches'])
+    flutter = flutter_branches(ctx)
     if fork and fl.get('custom_branch'):
         flutter.append(fl['custom_branch'])
     return [(sk, [sk['main'], sk['branch']] if fork else []), (fl, flutter)]
@@ -1005,6 +1077,24 @@ def new_unit(name, kind, repo, branch, old, remote_old):
 
 def start_run(ctx, args):
     sk, fl = ctx.skia, ctx.flutter
+    found = fl.get('foundation_branch')
+    takes = {}
+    for spec in args.take or []:
+        branch, sep, commit = spec.partition('=')
+        sha = rev(fl['repo'], commit) if sep else None
+        if branch not in flutter_branches(ctx):
+            raise Fatal('--take names %s, which is not a Flutter branch this sync builds' % (
+                branch or spec))
+        if not sha:
+            raise Fatal('--take needs BRANCH=COMMIT with a commit that is in the Flutter '
+                        'checkout; got %s' % spec)
+        takes[branch] = sha
+    edit = None
+    if args.edit:
+        edit = fl['base_branch'] if args.edit is True else args.edit
+        if edit not in ([found] if found else []) + [fl['base_branch']]:
+            raise Fatal('--edit names %s; it takes the base branch or the foundation branch'
+                        % edit)
     if ctx.run:
         log('Discarding unfinished run %s' % ctx.run['id'])
         abort_ops(ctx.skia_wt)
@@ -1037,29 +1127,39 @@ def start_run(ctx, args):
     ensure_worktree(fl['repo'], ctx.flutter_wt, '%s/%s' % (fl['upstream'], fl['main']))
 
     run = {'id': now().strftime('%Y%m%d-%H%M%S'), 'started': now().isoformat(timespec='seconds'),
-           'no_push': bool(args.no_push), 'edit': bool(args.edit), 'plan': plan, 'warnings': [], 'waiting': None,
+           'no_push': bool(args.no_push), 'edit': edit, 'plan': plan, 'warnings': [],
+           'waiting': None,
            'skia_upstream': rev(sk['repo'], '%s/%s' % (sk['upstream'], sk['main'])),
            'flutter_upstream': rev(fl['repo'], '%s/%s' % (fl['upstream'], fl['main'])),
            'stale': staleness(ctx, plan['tip_commit']), 'units': {}, 'order': []}
 
-    def add(kind, repo_key, branch):
+    def add(kind, repo_key, branch, on=None, pinned=False):
         r = sk if repo_key == 'skia' else fl
         name = 'skia' if repo_key == 'skia' else 'flutter:' + branch
-        local = rev(r['repo'], branch)
-        remote = rev(r['repo'], '%s/%s' % (r['origin'], branch))
+        local = rev(r['repo'], 'refs/heads/' + branch)
+        remote = rev(r['repo'], 'refs/remotes/%s/%s' % (r['origin'], branch))
         u = new_unit(name, kind, repo_key, branch, local or remote, remote)
+        u['on'], u['pinned'] = ('flutter:' + on if on else None), pinned
+        if repo_key == 'flutter' and branch in takes:
+            u['source'] = takes[branch]
+            plan['notes'].append('%s is rebuilt from the commits of %s (--take)' % (
+                branch, takes[branch][:12]))
         if local and remote and local != remote:
             u['status'] = 'blocked'
             u['note'] = 'local %s and %s/%s differ; reconcile them first' % (
                 branch, r['origin'], branch)
-        elif not local and not remote and kind != 'custom':
+        elif not local and not remote and kind != 'custom' and not u.get('source'):
             u['status'], u['note'] = 'blocked', 'branch %s does not exist' % branch
         run['units'][name] = u
         run['order'].append(name)
 
-    add('base', 'flutter', fl['base_branch'])
+    if found:
+        add('base', 'flutter', found)
+        for b in fl.get('foundation_derived_branches') or []:
+            add('derived', 'flutter', b, on=found)
+    add('base', 'flutter', fl['base_branch'], on=found, pinned=True)
     for b in fl['derived_branches']:
-        add('derived', 'flutter', b)
+        add('derived', 'flutter', b, on=fl['base_branch'])
     if fork:
         add('skia', 'skia', sk['branch'])
         if fl.get('custom_branch'):
@@ -1120,6 +1220,8 @@ def summarize(ctx):
         'notes': plan['notes'], 'warnings': run['warnings'],
         'branches': dict((u['branch'] if u['repo'] == 'flutter' else 'skia:' + u['branch'], {
             'status': u['status'], 'old': u.get('old'), 'new': u.get('new'),
+            'built_on': run['units'][u['on']]['branch'] if u.get('on') else None,
+            'taken_from': u.get('source'),
             'note': u.get('note'), 'conflicts_fixed': u.get('fixes', []),
             'already_upstream': u.get('skipped', []), 'checks': u.get('checks_ran', []),
             'checks_skipped': u.get('checks_skipped', []) + (
@@ -1386,9 +1488,14 @@ def main():
     p = sub.add_parser('check', help='read-only: report whether a sync is needed')
     p.set_defaults(func=cmd_check)
     p = sub.add_parser('run', help='start a sync')
-    p.add_argument('--edit', action='store_true',
-                   help='stop after rebuilding the base branch so a change can be committed '
-                        'to it; the change then flows into the branches built on it')
+    p.add_argument('--edit', nargs='?', const=True, default=None, metavar='BRANCH',
+                   help='stop after rebuilding BRANCH (the base branch when no name is given, '
+                        'or the foundation branch) so a change can be committed to it; the '
+                        'change then flows into the branches built on it')
+    p.add_argument('--take', action='append', metavar='BRANCH=COMMIT',
+                   help='rebuild BRANCH from the commits of COMMIT instead of from its own '
+                        'tip; for changing how commits are divided between branches. '
+                        'May be given more than once')
     p.add_argument('--no-push', action='store_true',
                    help='rebuild and check in the sync worktrees but push and move nothing')
     p.set_defaults(func=cmd_run)
